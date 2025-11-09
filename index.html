@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>GPU Benchmark (WebGL2)</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial}
+    .app{display:flex;flex-direction:column;height:100%}
+    header{background:#0b1220;color:#fff;padding:12px;display:flex;align-items:center;gap:12px}
+    header .title{font-weight:700}
+    main{flex:1;position:relative}
+    canvas{width:100%;height:100%;display:block}
+    .panel{position:absolute;left:12px;top:12px;background:rgba(0,0,0,0.55);color:#fff;padding:10px;border-radius:8px;min-width:220px}
+    .controls{display:flex;gap:8px;align-items:center}
+    footer{padding:8px;font-size:13px;background:#f3f4f6}
+    button{padding:8px 10px;border-radius:6px;border:1px solid rgba(0,0,0,0.08);background:#fff}
+    input[type=range]{width:140px}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="title">GPU Benchmark — WebGL2 (Static Site)</div>
+      <div style="margin-left:12px">목표 부하: <span id="targetText">80%</span></div>
+      <div style="margin-left:auto" class="controls">
+        <label>부하: <input id="targetRange" type="range" min="10" max="95" value="80"> </label>
+        <button id="startBtn">Start</button>
+        <button id="stopBtn" disabled>Stop</button>
+      </div>
+    </header>
+
+    <main>
+      <canvas id="glcanvas"></canvas>
+      <div class="panel" id="panel">
+        <div id="status">상태: idle</div>
+        <div id="progress">진행: 0%</div>
+        <div id="info" style="margin-top:8px">테스트 길이: 2분 (워밍업 포함)</div>
+        <div id="results" style="margin-top:8px;display:none"></div>
+      </div>
+    </main>
+
+    <footer>
+      Tip: For consistent results on phones, plug in charger and keep screen brightness constant.
+    </footer>
+  </div>
+
+<script>
+(function(){
+  const canvas = document.getElementById('glcanvas');
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const statusEl = document.getElementById('status');
+  const progressEl = document.getElementById('progress');
+  const resultsEl = document.getElementById('results');
+  const infoEl = document.getElementById('info');
+  const targetRange = document.getElementById('targetRange');
+  const targetText = document.getElementById('targetText');
+
+  let gl=null, program=null, anim=null, u_itersLoc=null, u_timeLoc=null;
+  let iterCount=40, MAX_ITERS=2000, lastTimes=[], baselineFPS=null;
+  const warmup=4000, testDuration=120000, adaptInterval=500;
+  let startTime=null, lastAdapt=0;
+  let targetLoad=parseInt(targetRange.value)/100;
+
+  function setStatus(s){statusEl.textContent='상태: '+s;}
+  function setProgress(p){progressEl.textContent='진행: '+Math.round(p*100)+'%';}
+  targetRange.addEventListener('input',()=>{targetLoad=parseInt(targetRange.value)/100;targetText.textContent=(targetLoad*100).toFixed(0)+'%';});
+
+  function createGL(){
+    canvas.width=canvas.clientWidth*devicePixelRatio;
+    canvas.height=canvas.clientHeight*devicePixelRatio;
+    gl=canvas.getContext('webgl2');
+    if(!gl){setStatus('WebGL2 지원 안됨');throw Error('no webgl2');}
+    const vs=`#version 300 es
+    in vec2 a_pos;out vec2 v_uv;void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0,1);}`;
+    const fs=`#version 300 es
+    precision highp float;in vec2 v_uv;out vec4 outColor;uniform int u_iters;uniform float u_time;
+    float heavy(vec2 p,int iters){float a=0.0;for(int i=0;i<2000;i++){if(i>=iters)break;p+=vec2(sin(float(i)+p.x+u_time),cos(float(i)+p.y-u_time))*0.00015;a+=dot(p,p)*0.5;a=fract(a*1.618);a=abs(a-0.5);}return a;}
+    void main(){float v=heavy(v_uv*100.0,u_iters);outColor=vec4(vec3(v),1.0);}`;
+    function compile(t,s){let sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS)){throw Error(gl.getShaderInfoLog(sh));}return sh;}
+    let v=compile(gl.VERTEX_SHADER,vs),f=compile(gl.FRAGMENT_SHADER,fs);
+    program=gl.createProgram();gl.attachShader(program,v);gl.attachShader(program,f);gl.bindAttribLocation(program,0,'a_pos');gl.linkProgram(program);
+    if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    let buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+    u_itersLoc=gl.getUniformLocation(program,'u_iters');u_timeLoc=gl.getUniformLocation(program,'u_time');gl.uniform1i(u_itersLoc,iterCount);
+  }
+  function resize(){if(!gl)return;const w=canvas.clientWidth*devicePixelRatio,h=canvas.clientHeight*devicePixelRatio;if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;gl.viewport(0,0,w,h);}}
+  function frame(now){
+    if(!startTime)startTime=now;const elapsed=now-startTime;
+    resize();gl.uniform1f(u_timeLoc,elapsed/1000);gl.uniform1i(u_itersLoc,iterCount);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    const t=performance.now();lastTimes.push(t);if(lastTimes.length>80)lastTimes.shift();
+    if(elapsed<warmup)setStatus('워밍업 중...');else if(baselineFPS==null){if(lastTimes.length>=5){let d=0;for(let i=1;i<lastTimes.length;i++)d+=lastTimes[i]-lastTimes[i-1];baselineFPS=1000/(d/(lastTimes.length-1));setStatus('러닝 중...');}}
+    else{if(t-lastAdapt>adaptInterval){lastAdapt=t;let d=0;for(let i=1;i<lastTimes.length;i++)d+=lastTimes[i]-lastTimes[i-1];let avgMs=d/(lastTimes.length-1);let recentFPS=1000/avgMs;let targetFPS=baselineFPS*(1.0-targetLoad);if(recentFPS>targetFPS*1.04)iterCount=Math.min(MAX_ITERS,iterCount+Math.max(1,Math.round(iterCount*0.17)));else if(recentFPS<targetFPS*0.96)iterCount=Math.max(1,iterCount-Math.max(1,Math.round(iterCount*0.12)));}
+      setProgress(Math.min(1,(elapsed-warmup)/testDuration));}
+    if(elapsed>=warmup+testDuration){cancelAnimationFrame(anim);let d=0;for(let i=1;i<lastTimes.length;i++)d+=lastTimes[i]-lastTimes[i-1];let avgMs=d/(lastTimes.length-1);let avgFPS=(1000/avgMs).toFixed(2);resultsEl.style.display='block';resultsEl.innerHTML='<b>결과</b><br>평균 FPS: '+avgFPS+'<br>기준 FPS: '+baselineFPS.toFixed(2)+'<br>최종 반복수: '+iterCount;setStatus('완료');stopBtn.disabled=true;startBtn.disabled=false;return;}
+    anim=requestAnimationFrame(frame);
+  }
+  function start(){try{createGL();}catch(e){setStatus('오류: '+e.message);return;}lastTimes=[];baselineFPS=null;startTime=null;iterCount=40;setStatus('시작');startBtn.disabled=true;stopBtn.disabled=false;anim=requestAnimationFrame(frame);}
+  function stop(){cancelAnimationFrame(anim);setStatus('중지됨');stopBtn.disabled=true;startBtn.disabled=false;}
+  startBtn.onclick=start;stopBtn.onclick=stop;
+})();
+</script>
+</body>
+</html>
